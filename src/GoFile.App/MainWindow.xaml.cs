@@ -27,7 +27,7 @@ public partial class MainWindow : Window
 {
     private const int DirectoryBatchSize = 64;
     private const string PrototypeNumber = "0005";
-    private const int RevisionNumber = 29;
+    private const int RevisionNumber = 30;
     private const string StartLocation = "gofile://start";
 
     private readonly WindowsDirectoryEnumerator _enumerator = new();
@@ -36,6 +36,12 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<DriveEntry> _drives = new();
     private readonly ICollectionView _fileView;
     private readonly ICollectionView _driveView;
+    private readonly ObservableCollection<StackViewEntry> _stackViewItems = new();
+    private readonly ICollectionView _stackView;
+    private readonly Dictionary<string, long> _stackSequenceByPath = new(StringComparer.OrdinalIgnoreCase);
+    private long _nextStackSequence = 1;
+    private string _stackSortProperty = nameof(StackViewEntry.Sequence);
+    private ListSortDirection _stackSortDirection = ListSortDirection.Ascending;
     private readonly ObservableCollection<BreadcrumbSegment> _breadcrumbSegments = new();
     private readonly Stack<string> _backHistory = new();
     private readonly Stack<string> _forwardHistory = new();
@@ -83,7 +89,9 @@ StartList.ItemsSource = _driveView;
 FilterBox.TextChanged +=
     FilterBox_TextChanged;
         BreadcrumbItems.ItemsSource = _breadcrumbSegments;
-        StackList.ItemsSource = _stack.Items;
+        _stackView = CollectionViewSource.GetDefaultView(_stackViewItems);
+        StackList.ItemsSource = _stackView;
+        ApplyStackSort();
 
         UpdateStackStatus();
         UpdateSortHeaders();
@@ -838,8 +846,69 @@ FilterBox.TextChanged +=
         StatusText.Text = removed switch { 0 => "Selected items are not in Stack", 1 => "Removed 1 item from Stack", _ => $"Removed {removed:N0} items from Stack" };
     }
 
+    private void SyncStackView()
+    {
+        var livePaths = new HashSet<string>(_stack.Items.Select(item => item.FullPath), StringComparer.OrdinalIgnoreCase);
+        foreach (var stalePath in _stackSequenceByPath.Keys.Where(path => !livePaths.Contains(path)).ToList())
+            _stackSequenceByPath.Remove(stalePath);
+
+        _stackViewItems.Clear();
+        foreach (var item in _stack.Items)
+        {
+            if (!_stackSequenceByPath.TryGetValue(item.FullPath, out var sequence))
+            {
+                sequence = _nextStackSequence++;
+                _stackSequenceByPath[item.FullPath] = sequence;
+            }
+            _stackViewItems.Add(new StackViewEntry(sequence, item));
+        }
+        ApplyStackSort();
+    }
+
+    private void StackHeader_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not GridViewColumnHeader header || header.Tag is not string propertyName) return;
+        if (_stackSortProperty == propertyName)
+            _stackSortDirection = _stackSortDirection == ListSortDirection.Ascending ? ListSortDirection.Descending : ListSortDirection.Ascending;
+        else
+        {
+            _stackSortProperty = propertyName;
+            _stackSortDirection = ListSortDirection.Ascending;
+        }
+        ApplyStackSort();
+        UpdateStackSortHeaders();
+    }
+
+    private void ApplyStackSort()
+    {
+        if (_stackView is not ListCollectionView view) return;
+        view.CustomSort = new StackViewEntryComparer(_stackSortProperty, _stackSortDirection);
+        view.Refresh();
+        UpdateStackSortHeaders();
+    }
+
+    private void UpdateStackSortHeaders()
+    {
+        if (StackSequenceHeader is null) return;
+        StackSequenceHeader.Content = "#";
+        StackNameHeader.Content = "Name";
+        StackSizeHeader.Content = "Size";
+        StackTypeHeader.Content = "Type";
+        StackLocationHeader.Content = "Location";
+        var mark = _stackSortDirection == ListSortDirection.Ascending ? "▲" : "▼";
+        switch (_stackSortProperty)
+        {
+            case nameof(StackViewEntry.Sequence): StackSequenceHeader.Content = $"# {mark}"; break;
+            case nameof(StackViewEntry.Name): StackNameHeader.Content = $"Name {mark}"; break;
+            case nameof(StackViewEntry.SizeBytes): StackSizeHeader.Content = $"Size {mark}"; break;
+            case nameof(StackViewEntry.Type): StackTypeHeader.Content = $"Type {mark}"; break;
+            case nameof(StackViewEntry.FullPath): StackLocationHeader.Content = $"Location {mark}"; break;
+        }
+    }
+
     private void UpdateStackStatus()
     {
+        SyncStackView();
         var size = FileSystemEntry.FormatBytes(_stack.TotalKnownBytes);
         StackButton.Content = _stack.Count == 0 ? "Stack: 0" : $"Stack: {_stack.Count:N0} · {size}";
         StackHeadingText.Text = _stack.Count == 0 ? "Stack" : $"Stack · {_stack.Count:N0} items · {size}";
@@ -896,7 +965,7 @@ FilterBox.TextChanged +=
 
     private void RemoveSelectedStackItems_Click(object sender, RoutedEventArgs e)
     {
-        var selected = StackList.SelectedItems.OfType<FileSystemEntry>().ToList();
+        var selected = StackList.SelectedItems.OfType<StackViewEntry>().ToList();
         if (selected.Count == 0) return;
         foreach (var item in selected) _stack.Remove(item.FullPath);
         FileList.Items.Refresh();
@@ -909,6 +978,10 @@ FilterBox.TextChanged +=
         if (_stack.Count == 0) return;
         var count = _stack.Count;
         _stack.Clear();
+        _stackSequenceByPath.Clear();
+        _nextStackSequence = 1;
+        _stackSortProperty = nameof(StackViewEntry.Sequence);
+        _stackSortDirection = ListSortDirection.Ascending;
         FileList.Items.Refresh();
         UpdateStackStatus();
         StatusText.Text = count == 1 ? "Cleared 1 item from Stack" : $"Cleared {count:N0} items from Stack";
@@ -1064,6 +1137,49 @@ FilterBox.TextChanged +=
         var root = Path.GetPathRoot(path);
         if (!string.IsNullOrWhiteSpace(root) && string.Equals(path, root, StringComparison.OrdinalIgnoreCase)) return path;
         return path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private sealed class StackViewEntry
+    {
+        public StackViewEntry(long sequence, FileSystemEntry item)
+        {
+            Sequence = sequence;
+            Item = item;
+        }
+        public long Sequence { get; }
+        public FileSystemEntry Item { get; }
+        public string Name => Item.Name;
+        public long? SizeBytes => Item.SizeBytes;
+        public string DisplaySize => Item.DisplaySize;
+        public string Type => Item.Type;
+        public string FullPath => Item.FullPath;
+    }
+
+    private sealed class StackViewEntryComparer : System.Collections.IComparer
+    {
+        private readonly string _propertyName;
+        private readonly int _direction;
+        public StackViewEntryComparer(string propertyName, ListSortDirection direction)
+        {
+            _propertyName = propertyName;
+            _direction = direction == ListSortDirection.Ascending ? 1 : -1;
+        }
+        public int Compare(object? x, object? y)
+        {
+            if (ReferenceEquals(x, y)) return 0;
+            if (x is not StackViewEntry left) return -1;
+            if (y is not StackViewEntry right) return 1;
+            var result = _propertyName switch
+            {
+                nameof(StackViewEntry.Sequence) => left.Sequence.CompareTo(right.Sequence),
+                nameof(StackViewEntry.SizeBytes) => Nullable.Compare(left.SizeBytes, right.SizeBytes),
+                nameof(StackViewEntry.Type) => StringComparer.CurrentCultureIgnoreCase.Compare(left.Type, right.Type),
+                nameof(StackViewEntry.FullPath) => StringComparer.CurrentCultureIgnoreCase.Compare(left.FullPath, right.FullPath),
+                _ => StringComparer.CurrentCultureIgnoreCase.Compare(left.Name, right.Name)
+            };
+            result *= _direction;
+            return result != 0 ? result : left.Sequence.CompareTo(right.Sequence);
+        }
     }
 
     private sealed class FileSystemEntryComparer : System.Collections.IComparer
