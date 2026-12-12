@@ -1,0 +1,56 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v10.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v10.0": {
+      "GoFile.App/1.0.0": {
+        "dependencies": {
+          "GoFile.Core": "1.0.0",
+          "GoFile.Windows": "1.0.0"
+        },
+        "runtime": {
+          "GoFile.App.dll": {}
+        }
+      },
+      "GoFile.Core/1.0.0": {
+        "runtime": {
+          "GoFile.Core.dll": {
+            "assemblyVersion": "1.0.0.0",
+            "fileVersion": "1.0.0.0"
+          }
+        }
+      },
+      "GoFile.Windows/1.0.0": {
+        "dependencies": {
+          "GoFile.Core": "1.0.0"
+        },
+        "runtime": {
+          "GoFile.Windows.dll": {
+            "assemblyVersion": "1.0.0.0",
+            "fileVersion": "1.0.0.0"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "GoFile.App/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "GoFile.Core/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "GoFile.Windows/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}

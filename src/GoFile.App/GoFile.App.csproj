@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>WinExe</OutputType>
+
+        <TargetFramework>net10.0-windows</TargetFramework>
+
+        <UseWPF>true</UseWPF>
+
+        <ImplicitUsings>enable</ImplicitUsings>
+
+        <Nullable>enable</Nullable>
+
+        <ApplicationIcon>Assets\goFile.ico</ApplicationIcon>
+    </PropertyGroup>
+
+
+    <ItemGroup>
+
+        <ProjectReference Include="..\GoFile.Core\GoFile.Core.csproj" />
+
+        <ProjectReference Include="..\GoFile.Windows\GoFile.Windows.csproj" />
+
+    </ItemGroup>
+
+
+    <ItemGroup>
+
+        <Resource Include="Assets\goFile.ico" />
+
+    </ItemGroup>
+
+</Project>
