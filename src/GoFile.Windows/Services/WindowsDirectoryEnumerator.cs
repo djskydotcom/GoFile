@@ -90,6 +90,7 @@ public sealed class WindowsDirectoryEnumerator : IDirectoryEnumerator
             channel.Reader.ReadAllAsync(
                 cancellationToken))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             yield return batch;
         }
     }
@@ -190,6 +191,7 @@ public sealed class WindowsDirectoryEnumerator : IDirectoryEnumerator
             channel.Reader.ReadAllAsync(
                 cancellationToken))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             yield return directory;
         }
     }

@@ -92,6 +92,21 @@ public sealed class FileStackService
         return true;
     }
 
+    public bool Replace(string oldPath, FileSystemEntry replacement)
+    {
+        if (!_itemsByPath.TryGetValue(oldPath, out var existing)) return false;
+        if (!string.Equals(oldPath, replacement.FullPath, StringComparison.OrdinalIgnoreCase) &&
+            _itemsByPath.ContainsKey(replacement.FullPath))
+            throw new InvalidOperationException("The replacement path is already in the Stack.");
+        var index = _items.IndexOf(existing);
+        _itemsByPath.Remove(oldPath);
+        existing.IsInStack = false;
+        replacement.IsInStack = true;
+        _itemsByPath.Add(replacement.FullPath, replacement);
+        _items[index] = replacement;
+        return true;
+    }
+
 
     public void Clear()
     {

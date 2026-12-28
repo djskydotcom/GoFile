@@ -3,6 +3,9 @@ using System.ComponentModel;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Text.Json;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -18,6 +21,7 @@ using UIOption = Microsoft.VisualBasic.FileIO.UIOption;
 using RecycleOption = Microsoft.VisualBasic.FileIO.RecycleOption;
 
 using GoFile.Core.Models;
+using GoFile.Core.Actions;
 using GoFile.Core.Services;
 using GoFile.Windows.Services;
 
@@ -27,18 +31,28 @@ public partial class MainWindow : Window
 {
     private const int DirectoryBatchSize = 64;
     private const string PrototypeNumber = "0005";
-    private const int RevisionNumber = 30;
+    private const int RevisionNumber = 35;
     private const string StartLocation = "gofile://start";
 
     private readonly WindowsDirectoryEnumerator _enumerator = new();
+    private readonly FileOperationService _fileOperations = new();
+    private readonly BatchRenameService _batchRenames;
     private readonly FileStackService _stack = new();
+    private readonly ActionRegistry _actions = new();
+    private readonly StackStorage _stackStorage = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GoFile", "stack.json"));
+    private readonly SettingsStorage _settingsStorage = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GoFile", "settings.json"));
+    private AppSettings _settings = AppSettings.Default;
+    private readonly List<string> _registeredToolIds = [];
     private readonly ObservableCollection<FileSystemEntry> _items = new();
     private readonly ObservableCollection<DriveEntry> _drives = new();
     private readonly ICollectionView _fileView;
     private readonly ICollectionView _driveView;
     private readonly ObservableCollection<StackViewEntry> _stackViewItems = new();
     private readonly ICollectionView _stackView;
-    private readonly Dictionary<string, long> _stackSequenceByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, StackViewEntry> _stackViewByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FileSystemEntry> _visibleItemsByPath = new(StringComparer.OrdinalIgnoreCase);
     private long _nextStackSequence = 1;
     private string _stackSortProperty = nameof(StackViewEntry.Sequence);
     private ListSortDirection _stackSortDirection = ListSortDirection.Ascending;
@@ -49,16 +63,29 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _navigationCts;
     private CancellationTokenSource? _breadcrumbMenuCts;
     private string? _currentPath;
-    private FileSystemEntry? _contextTargetItem;
-    private List<string> _pendingFileOperationPaths = new();
-    private bool _pendingFileOperationIsCut;
     private long _navigationGeneration;
+    private Task _stackSaveTask = Task.CompletedTask;
+    private Task _settingsSaveTask = Task.CompletedTask;
+    private bool _settingsLoading = true;
+    private bool _stackPersistenceEnabled = true;
+    private bool _stackReady;
+    private bool _isClosed;
+    private bool _closeAfterStackSave;
+    private bool _waitingForStackSave;
+    private MoveUndoToken? _lastUndoMove;
+    private IReadOnlyList<MoveUndoToken>? _lastBatchUndo;
+    private bool _undoInProgress;
+    private bool _batchRenameInProgress;
+    private long _fileOperationGeneration;
+    private Point _dragStart;
+    private bool _dragStartedOnFile;
     private string _sortProperty = nameof(FileSystemEntry.Name);
     private ListSortDirection _sortDirection = ListSortDirection.Ascending;
 
     public MainWindow()
     {
         InitializeComponent();
+        _batchRenames = new BatchRenameService(_fileOperations);
         Title = $"GoFile // PROTOTYPE {PrototypeNumber} // rev.{RevisionNumber}";
 
         _fileView =
@@ -92,12 +119,41 @@ FilterBox.TextChanged +=
         _stackView = CollectionViewSource.GetDefaultView(_stackViewItems);
         StackList.ItemsSource = _stackView;
         ApplyStackSort();
+        StackButton.IsEnabled = false;
+        SettingsButton.IsEnabled = false;
+        StackList.IsEnabled = false;
+        StackList.MouseDoubleClick += StackList_MouseDoubleClick;
+        StackList.ToolTip = "Double-click or press Enter to go to the selected item";
+        StackList.AllowDrop = true;
+        StackList.DragOver += Stack_DragOver;
+        StackList.Drop += Stack_Drop;
+        StackButton.AllowDrop = true;
+        StackButton.DragOver += Stack_DragOver;
+        StackButton.Drop += Stack_Drop;
+        FileList.PreviewMouseLeftButtonDown += FileList_PreviewMouseLeftButtonDown;
+        FileList.PreviewMouseMove += FileList_PreviewMouseMove;
+        RegisterActions();
+        FileList.PreviewMouseRightButtonDown += List_PreviewMouseRightButtonDown;
+        StackList.PreviewMouseRightButtonDown += List_PreviewMouseRightButtonDown;
+        StackList.ContextMenu = new ContextMenu
+        {
+            Background = FileList.ContextMenu.Background,
+            Foreground = FileList.ContextMenu.Foreground,
+            BorderBrush = FileList.ContextMenu.BorderBrush,
+            BorderThickness = FileList.ContextMenu.BorderThickness,
+            Padding = FileList.ContextMenu.Padding,
+            Template = FileList.ContextMenu.Template
+        };
+        StackList.ContextMenu.Resources.MergedDictionaries.Add(FileList.ContextMenu.Resources);
+        StackList.ContextMenuOpening += (_, e) => e.Handled = true;
+        FileList.ContextMenuOpening += (_, e) => e.Handled = true;
 
         UpdateStackStatus();
         UpdateSortHeaders();
 
         SourceInitialized += MainWindow_SourceInitialized;
         Loaded += MainWindow_Loaded;
+        Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
     }
 
@@ -108,15 +164,156 @@ FilterBox.TextChanged +=
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        await NavigateAsync(PathBox.Text, addToHistory: false);
+        var navigation = NavigateAsync(PathBox.Text, addToHistory: false);
+        await RestoreSettingsAsync();
+        if (_isClosed) return;
+        await RestoreStackAsync();
+        if (_isClosed) return;
+        _stackReady = true;
+        StackButton.IsEnabled = true;
+        StackList.IsEnabled = true;
+        await navigation;
+    }
+
+    private async void MainWindow_Closing(object? sender, CancelEventArgs e)
+    {
+        if (_undoInProgress || _batchRenameInProgress)
+        {
+            e.Cancel = true;
+            StatusText.Text = "Wait for the rename or undo to finish before closing.";
+            return;
+        }
+        if (_closeAfterStackSave || (_stackSaveTask.IsCompleted && _settingsSaveTask.IsCompleted)) return;
+        e.Cancel = true;
+        if (_waitingForStackSave) return;
+        _waitingForStackSave = true;
+        Task pendingStack;
+        Task pendingSettings;
+        do
+        {
+            pendingStack = _stackSaveTask;
+            pendingSettings = _settingsSaveTask;
+            await Task.WhenAll(pendingStack, pendingSettings);
+        } while (!ReferenceEquals(pendingStack, _stackSaveTask) || !ReferenceEquals(pendingSettings, _settingsSaveTask));
+        _closeAfterStackSave = true;
+        Close();
     }
 
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
+        _isClosed = true;
         _navigationCts?.Cancel();
         _navigationCts?.Dispose();
         _breadcrumbMenuCts?.Cancel();
         _breadcrumbMenuCts?.Dispose();
+    }
+
+    private async Task RestoreSettingsAsync()
+    {
+        try
+        {
+            ApplySettings(await Task.Run(() => _settingsStorage.LoadAsync()));
+            if (!_isClosed) SettingsButton.IsEnabled = true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or JsonException)
+        {
+            if (!_isClosed)
+                MessageBox.Show(this, $"Could not load settings. The saved file was not changed; settings are disabled for this session.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                    "GoFile", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _settingsLoading = false;
+        }
+    }
+
+    private void Settings_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SettingsWindow(_actions.Actions, _settings) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        SettingsButton.IsEnabled = false;
+        _settingsSaveTask = SaveSettingsAsync(dialog.Settings);
+    }
+
+    private async Task SaveSettingsAsync(AppSettings settings)
+    {
+        try
+        {
+            await Task.Run(() => _settingsStorage.SaveAsync(settings));
+            ApplySettings(settings);
+            if (!_isClosed) StatusText.Text = "Settings saved";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or JsonException or ArgumentException)
+        {
+            if (!_isClosed)
+                MessageBox.Show(this, $"Could not save settings. The previous menu settings remain in use.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                    "GoFile", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            if (!_isClosed) SettingsButton.IsEnabled = true;
+        }
+    }
+
+    private void ApplySettings(AppSettings settings)
+    {
+        foreach (var id in _registeredToolIds) _actions.Unregister(id);
+        _registeredToolIds.Clear();
+        foreach (var tool in settings.CustomTools)
+        {
+            _actions.Register(new(tool.ActionId, tool.Name, null, ActionSource.Browser | ActionSource.Stack,
+                1, tool.SupportsMultiple ? null : 1, context => RunCustomToolAsync(tool, context), tool.CanRun));
+            _registeredToolIds.Add(tool.ActionId);
+        }
+        _settings = settings;
+    }
+
+    private async Task RestoreStackAsync()
+    {
+        try
+        {
+            var snapshot = await Task.Run(() => _stackStorage.LoadAsync());
+            foreach (var entry in snapshot.Entries)
+            {
+                _stack.Add(entry.Item);
+                var viewEntry = new StackViewEntry(entry.Sequence, entry.Item);
+                _stackViewByPath.Add(entry.Item.FullPath, viewEntry);
+                _stackViewItems.Add(viewEntry);
+                SetVisibleStackMarker(entry.Item.FullPath, true);
+            }
+            _nextStackSequence = snapshot.NextSequence;
+            UpdateStackStatus();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or JsonException)
+        {
+            _stackPersistenceEnabled = false;
+            if (!_isClosed)
+                MessageBox.Show(this, $"Could not restore the saved Stack. The saved file was not changed; Stack saving is disabled for this session.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                    "GoFile", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void QueueStackSave()
+    {
+        if (!_stackPersistenceEnabled) return;
+        var snapshot = new StackSnapshot(_nextStackSequence,
+            _stackViewItems.Select(entry => new StackSnapshotEntry(entry.Sequence, entry.Item)).ToList());
+        _stackSaveTask = SaveStackAfterAsync(_stackSaveTask, snapshot);
+    }
+
+    private async Task SaveStackAfterAsync(Task previous, StackSnapshot snapshot)
+    {
+        await previous;
+        try
+        {
+            await Task.Run(() => _stackStorage.SaveAsync(snapshot));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or JsonException)
+        {
+            StatusText.Text = $"Could not save Stack: {ex.Message}";
+            MessageBox.Show(this, $"Could not save the Stack. Changes may be lost when GoFile closes.{Environment.NewLine}{Environment.NewLine}{ex.Message}",
+                "GoFile", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private async Task NavigateAsync(string path, bool addToHistory = true)
@@ -152,6 +349,7 @@ FilterBox.TextChanged +=
         StartList.Visibility = Visibility.Collapsed;
         FileList.Visibility = Visibility.Visible;
         _items.Clear();
+        _visibleItemsByPath.Clear();
         UpdateNavigationButtons();
         UpdateSelectionStatus();
         StatusText.Text = $"Loading {path}";
@@ -168,10 +366,10 @@ FilterBox.TextChanged +=
                 foreach (var item in batch)
                 {
                     item.IsInStack = _stack.Contains(item.FullPath);
+                    _visibleItemsByPath[item.FullPath] = item;
                     _items.Add(item);
                 }
 
-                _fileView.Refresh();
                 StatusText.Text = $"Loading {path} · {_items.Count:N0} items";
                 await Dispatcher.Yield(DispatcherPriority.Background);
             }
@@ -224,6 +422,7 @@ FilterBox.TextChanged +=
         _breadcrumbSegments.Add(new BreadcrumbSegment("Start", StartLocation, true));
         FileList.Visibility = Visibility.Collapsed;
         StartList.Visibility = Visibility.Visible;
+        _visibleItemsByPath.Clear();
         _drives.Clear();
         UpdateNavigationButtons();
         UpdateSelectionStatus();
@@ -446,8 +645,13 @@ FilterBox.TextChanged +=
         _breadcrumbMenuCts?.Cancel();
         _breadcrumbMenuCts?.Dispose();
         _breadcrumbMenuCts = new CancellationTokenSource();
-        var token = _breadcrumbMenuCts.Token;
+        var menuCts = _breadcrumbMenuCts;
+        var token = menuCts.Token;
         var menu = new ContextMenu();
+        menu.Closed += (_, _) =>
+        {
+            if (!token.IsCancellationRequested) menuCts.Cancel();
+        };
         menu.Items.Add(new MenuItem { Header = "Loading folders…", IsEnabled = false });
         button.ContextMenu = menu;
         menu.IsOpen = true;
@@ -457,7 +661,8 @@ FilterBox.TextChanged +=
             var siblings = new List<string>();
             await foreach (var sibling in _enumerator.EnumerateChildDirectoriesAsync(parentPath, token)) siblings.Add(sibling);
             token.ThrowIfCancellationRequested();
-            siblings.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(GetLeafName(a), GetLeafName(b)));
+            await Task.Run(() => siblings.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(GetLeafName(a), GetLeafName(b))), token);
+            token.ThrowIfCancellationRequested();
             menu.Items.Clear();
 
             if (siblings.Count == 0)
@@ -466,11 +671,15 @@ FilterBox.TextChanged +=
                 return;
             }
 
-            foreach (var sibling in siblings)
+            for (var index = 0; index < siblings.Count; index++)
             {
+                token.ThrowIfCancellationRequested();
+                var sibling = siblings[index];
                 var item = new MenuItem { Header = GetLeafName(sibling), Tag = sibling, IsCheckable = true, IsChecked = PathsEqual(sibling, segmentPath) };
                 item.Click += BreadcrumbSibling_Click;
                 menu.Items.Add(item);
+                if ((index + 1) % DirectoryBatchSize == 0)
+                    await Dispatcher.Yield(DispatcherPriority.Background);
             }
         }
         catch (OperationCanceledException) { }
@@ -541,11 +750,212 @@ FilterBox.TextChanged +=
     // =========================================================
 
     private bool CanOperateOnCurrentFolder =>
+        !_undoInProgress &&
         !IsStartPath(_currentPath) &&
-        !string.IsNullOrWhiteSpace(_currentPath) &&
-        Directory.Exists(_currentPath);
+        !string.IsNullOrWhiteSpace(_currentPath);
 
-    private static void OpenWithWindows(string path)
+    private void RegisterActions()
+    {
+        static Func<ActionContext, Task> Sync(Action<ActionContext> action) => context =>
+        {
+            action(context);
+            return Task.CompletedTask;
+        };
+        bool FolderAvailable(ActionContext context) => !_undoInProgress &&
+            !string.IsNullOrWhiteSpace(context.CurrentDirectory) && !IsStartPath(context.CurrentDirectory);
+        const ActionSource items = ActionSource.Browser | ActionSource.Stack;
+        const ActionSource folders = ActionSource.Browser | ActionSource.Background;
+        _actions.Register(new("open", "Open", "Enter", ActionSource.Browser, 1, 1, async context =>
+        {
+            var item = context.TargetItems[0];
+            if (item.IsDirectory) await NavigateAsync(item.FullPath);
+            else OpenWithWindows(item.FullPath);
+        }));
+        _actions.Register(new("go-to", "Go to item", "Enter", ActionSource.Stack, 1, 1,
+            context => NavigateToStackPathAsync(context.TargetItems[0].FullPath)));
+        _actions.Register(new("copy", "Copy", "Ctrl+C", items, 1, null, Sync(context => CopyOrCutSelection(context.TargetItems, false))));
+        _actions.Register(new("cut", "Cut", "Ctrl+X", items, 1, null, Sync(context => CopyOrCutSelection(context.TargetItems, true))));
+        _actions.Register(new("paste", "Paste here", "Ctrl+V", folders, 0, null,
+            context => PasteHereAsync(context.CurrentDirectory!), FolderAvailable));
+        _actions.Register(new("new-folder", "New folder...", null, folders, 0, null,
+            context => CreateFolderAsync(context.CurrentDirectory!), FolderAvailable));
+        _actions.Register(new("rename", "Rename", "F2", ActionSource.Browser, 1, 1,
+            context => RenameSelectionAsync(context.TargetItems[0]), FolderAvailable));
+        _actions.Register(new("batch-rename", "Batch rename...", null, items, 1, null,
+            context => ShowBatchRenameAsync(context.Source == ActionSource.Stack
+                    ? context.TargetItems.OrderBy(item =>
+                        _stackViewByPath.TryGetValue(item.FullPath, out var entry) ? entry.Sequence : long.MaxValue).ToArray()
+                    : context.TargetItems,
+                context.Source == ActionSource.Stack ? "Selected Stack entries" : "Selected files"),
+            _ => _stackReady && !_undoInProgress));
+        _actions.Register(new("delete", "Delete", "Del", ActionSource.Browser, 1, null,
+            context => DeleteSelectionAsync(context.TargetItems, context.CurrentDirectory!), FolderAvailable));
+        _actions.Register(new("stack-add", "Add to Stack", "Space", ActionSource.Browser, 1, null,
+            Sync(context => AddItemsToStack(context.TargetItems)), _ => _stackReady && !_undoInProgress));
+        _actions.Register(new("stack-remove", "Remove from Stack", null, items, 1, null,
+            Sync(context => RemoveItemsFromStack(context.TargetItems)), _ => _stackReady && !_undoInProgress));
+        _actions.Register(new("paths", "Copy full path", "Ctrl+Shift+C", items, 1, null,
+            Sync(context => CopySelectedPaths(context.TargetItems))));
+        _actions.Register(new("undo", "Undo last rename or move", "Ctrl+Z", folders | ActionSource.Stack, 0, null,
+            _ => UndoMoveAsync(), _ => (_lastUndoMove is not null || _lastBatchUndo is { Count: > 0 }) && !_undoInProgress));
+        _actions.Register(new("terminal", "Open PowerShell here", null, folders, 0, null,
+            Sync(context => OpenTerminal(context.CurrentDirectory!)), FolderAvailable));
+    }
+
+    private ActionContext CreateActionContext(ListView list, FileSystemEntry? clicked, bool background)
+    {
+        var isStack = ReferenceEquals(list, StackList);
+        var selected = isStack
+            ? StackList.SelectedItems.OfType<StackViewEntry>().Select(entry => entry.Item)
+            : FileList.SelectedItems.OfType<FileSystemEntry>();
+        return ActionContext.Resolve(background ? ActionSource.Background : isStack ? ActionSource.Stack : ActionSource.Browser,
+            clicked, selected, _currentPath);
+    }
+
+    private void List_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not ListView list || e.OriginalSource is not DependencyObject source) return;
+        var row = FindVisualParent<ListViewItem>(source);
+        var clicked = row?.DataContext switch
+        {
+            FileSystemEntry item when ReferenceEquals(list, FileList) => item,
+            StackViewEntry entry when ReferenceEquals(list, StackList) => entry.Item,
+            _ => null
+        };
+        e.Handled = true;
+        ShowActionMenu(list, CreateActionContext(list, clicked, clicked is null), false);
+    }
+
+    private void ShowActionMenu(ListView list, ActionContext context, bool keyboard)
+    {
+        if (_settingsLoading)
+        {
+            StatusText.Text = "Loading settings...";
+            return;
+        }
+        var menu = list.ContextMenu;
+        menu.Items.Clear();
+        string? previousGroup = null;
+        foreach (var (action, group) in ContextMenuSettings.VisibleActions(_actions.Actions, _settings.ContextMenu, context))
+        {
+            if (previousGroup is not null && !string.Equals(previousGroup, group, StringComparison.OrdinalIgnoreCase))
+                menu.Items.Add(new Separator());
+            var item = new MenuItem { Header = action.Label, InputGestureText = action.Gesture ?? "", IsEnabled = action.CanExecute(context) };
+            if (_settings.ShowMenuIcons)
+                item.Icon = new TextBlock { Text = MenuIcon(action.Id), FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 13 };
+            item.Click += async (_, _) =>
+            {
+                if (!action.CanExecute(context))
+                {
+                    StatusText.Text = $"{action.Label} is no longer available.";
+                    return;
+                }
+                await _actions.ExecuteAsync(action.Id, context);
+            };
+            menu.Items.Add(item);
+            previousGroup = group;
+        }
+        menu.PlacementTarget = list;
+        menu.Placement = keyboard ? System.Windows.Controls.Primitives.PlacementMode.Center : System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+        menu.IsOpen = true;
+    }
+
+    private static string MenuIcon(string id) => id switch
+    {
+        "open" => "\uE8E5",
+        "go-to" => "\uE8A7",
+        "copy" or "paths" => "\uE8C8",
+        "cut" => "\uE8C6",
+        "paste" => "\uE77F",
+        "new-folder" => "\uE8F4",
+        "rename" or "batch-rename" => "\uE8AC",
+        "delete" => "\uE74D",
+        "stack-add" => "\uE710",
+        "stack-remove" => "\uE738",
+        "undo" => "\uE7A7",
+        "terminal" => "\uE756",
+        _ => "\uE90F"
+    };
+
+    private async Task RunCustomToolAsync(CustomTool tool, ActionContext context)
+    {
+        try
+        {
+            var start = CustomToolLauncher.CreateStartInfo(tool, context);
+            var description = $"{tool.Executable}{Environment.NewLine}Argument template: {string.Join(" | ", tool.Arguments)}";
+            if (!ConfirmPaths($"Run {tool.Name}", context.TargetItems.Select(item => item.FullPath).ToList(),
+                    description, "Executable")) return;
+            using var process = await Task.Run(() => Process.Start(start));
+            if (process is null) throw new InvalidOperationException("The program did not start.");
+            StatusText.Text = $"Started {tool.Name}";
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or
+                                   SecurityException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            StatusText.Text = $"Could not run {tool.Name}: {ex.Message}";
+            MessageBox.Show(this, StatusText.Text, "Custom tool", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async Task ExecuteSelectionActionAsync(string id, ListView list)
+    {
+        var context = CreateActionContext(list, null, ReferenceEquals(list, FileList) && FileList.SelectedItems.Count == 0);
+        var action = _actions.Actions.Single(action => action.Id == id);
+        if (action.CanExecute(context)) await _actions.ExecuteAsync(id, context);
+    }
+
+    private async Task CreateFolderAsync(string directory)
+    {
+        var name = Interaction.InputBox($"Create a folder in:{Environment.NewLine}{directory}{Environment.NewLine}{Environment.NewLine}Folder name:",
+            "New folder", "New folder");
+        if (string.IsNullOrEmpty(name)) return;
+        try
+        {
+            var path = await Task.Run(() => _fileOperations.CreateFolder(directory, name));
+            if (_currentPath is not null && PathsEqual(_currentPath, directory)) await RefreshAsync();
+            StatusText.Text = $"Created folder: {path}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException or NotSupportedException)
+        {
+            StatusText.Text = $"Could not create folder: {ex.Message}";
+            MessageBox.Show(this, StatusText.Text, "New folder", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private bool ConfirmPaths(string action, IReadOnlyList<string> paths, string? destination = null, string detailLabel = "Destination")
+    {
+        var dialog = new Window
+        {
+            Owner = this, Title = "GoFile - Confirm", Width = 650, Height = 400,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false
+        };
+        var panel = new DockPanel { Margin = new Thickness(12) };
+        var message = new TextBlock
+        {
+            Text = $"{action}: {paths.Count:N0} item(s)",
+            Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap
+        };
+        DockPanel.SetDock(message, Dock.Top);
+        panel.Children.Add(message);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 8, 0, 0) };
+        var accept = new Button { Content = action, IsDefault = true, MinWidth = 100, Margin = new Thickness(0, 0, 8, 0), Padding = new Thickness(8, 4, 8, 4) };
+        accept.Click += (_, _) => dialog.DialogResult = true;
+        buttons.Children.Add(accept);
+        buttons.Children.Add(new Button { Content = "Cancel", IsCancel = true, MinWidth = 80, Padding = new Thickness(8, 4, 8, 4) });
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        panel.Children.Add(buttons);
+        panel.Children.Add(new TextBox
+        {
+            Text = (destination is null ? "" : $"{detailLabel}: {destination}{Environment.NewLine}{Environment.NewLine}Targets:{Environment.NewLine}") +
+                   string.Join(Environment.NewLine, paths),
+            IsReadOnly = true, AcceptsReturn = true,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
+        });
+        dialog.Content = panel;
+        return dialog.ShowDialog() == true;
+    }
+
+    private void OpenWithWindows(string path)
     {
         try
         {
@@ -555,131 +965,76 @@ FilterBox.TextChanged +=
                 UseShellExecute = true
             });
         }
-        catch
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
         {
-            // The caller reports operation failures through StatusText where relevant.
+            StatusText.Text = $"Could not open {path}: {ex.Message}";
         }
     }
 
-    private void OpenSelection_Click(object sender, RoutedEventArgs e)
-    {
-        if (IsStartPath(_currentPath)) return;
-        if (FileList.SelectedItem is not FileSystemEntry item) return;
-        if (item.IsDirectory) _ = NavigateAsync(item.FullPath);
-        else OpenWithWindows(item.FullPath);
-    }
-
-    private void CopySelection_Click(object sender, RoutedEventArgs e) => CopyOrCutSelection(cut: false);
-    private void CutSelection_Click(object sender, RoutedEventArgs e) => CopyOrCutSelection(cut: true);
-    private async void PasteHere_Click(object sender, RoutedEventArgs e) => await PasteHereAsync();
-    private async void RenameSelection_Click(object sender, RoutedEventArgs e) => await RenameSelectionAsync();
-    private async void DeleteSelection_Click(object sender, RoutedEventArgs e) => await DeleteSelectionAsync();
     private async void CopyStackHere_Click(object sender, RoutedEventArgs e) => await CopyStackHereAsync();
 
-    private void CopyOrCutSelection(bool cut)
+    private void CopyOrCutSelection(IReadOnlyList<FileSystemEntry> selected, bool cut)
     {
-        if (IsStartPath(_currentPath)) return;
-        var selected = GetSelectedFileItems();
         if (selected.Count == 0) return;
-        _pendingFileOperationPaths = selected.Select(item => item.FullPath).ToList();
-        _pendingFileOperationIsCut = cut;
         try
         {
             var files = new StringCollection();
-            files.AddRange(_pendingFileOperationPaths.ToArray());
+            files.AddRange(selected.Select(item => item.FullPath).ToArray());
             var data = new DataObject();
             data.SetFileDropList(files);
             var effect = new MemoryStream(BitConverter.GetBytes(cut ? 2 : 5));
             data.SetData("Preferred DropEffect", effect);
             Clipboard.SetDataObject(data, true);
+            StatusText.Text = selected.Count == 1 ? (cut ? "Cut 1 item" : "Copied 1 item") : (cut ? $"Cut {selected.Count:N0} items" : $"Copied {selected.Count:N0} items");
         }
-        catch { }
-        StatusText.Text = selected.Count == 1 ? (cut ? "Cut 1 item" : "Copied 1 item") : (cut ? $"Cut {selected.Count:N0} items" : $"Copied {selected.Count:N0} items");
+        catch (Exception ex) { StatusText.Text = $"Clipboard error: {ex.Message}"; }
     }
 
-    private async Task PasteHereAsync()
+    private async Task PasteHereAsync(string destination)
     {
-        if (!CanOperateOnCurrentFolder) return;
-        List<string> sourcePaths;
-        bool move;
-        if (_pendingFileOperationPaths.Count > 0)
-        {
-            sourcePaths = _pendingFileOperationPaths.Where(PathExists).ToList();
-            move = _pendingFileOperationIsCut;
-        }
-        else
-        {
-            if (!Clipboard.ContainsFileDropList()) return;
-            sourcePaths = Clipboard.GetFileDropList().Cast<string>().Where(PathExists).ToList();
-            move = ClipboardRequestsMove();
-        }
-        if (sourcePaths.Count == 0) return;
-        var destination = _currentPath!;
-        StatusText.Text = move ? "Moving…" : "Copying…";
         try
         {
-            await Task.Run(() =>
-            {
-                foreach (var source in sourcePaths)
-                {
-                    var desiredTarget = Path.Combine(destination, GetLeafName(source));
-                    if (move && PathsEqual(source, desiredTarget)) continue;
-                    var target = GetAvailablePasteTarget(desiredTarget);
-                    if (move) MovePath(source, target); else CopyPath(source, target);
-                }
-            });
-            if (move)
-            {
-                _pendingFileOperationPaths.Clear();
-                _pendingFileOperationIsCut = false;
-            }
-            StatusText.Text = move ? $"Moved {sourcePaths.Count:N0} item(s)" : $"Pasted {sourcePaths.Count:N0} item(s)";
-            await RefreshAsync();
+            if (!Clipboard.ContainsFileDropList()) return;
+            var sourcePaths = Clipboard.GetFileDropList().Cast<string>().ToList();
+            var move = ClipboardRequestsMove();
+            if (sourcePaths.Count == 0) return;
+            if (move && !ConfirmPaths("Move", sourcePaths, destination)) return;
+            ClearUndoHistory();
+            var generation = ++_fileOperationGeneration;
+            StatusText.Text = move ? "Moving…" : "Copying…";
+            var results = await Task.Run(() => _fileOperations.Transfer(sourcePaths, destination, move,
+                renameCollisions: true, captureUndo: move && sourcePaths.Count == 1));
+            if (generation == _fileOperationGeneration && results.Count == 1)
+                _lastUndoMove = results[0].UndoToken;
+            await ShowTransferResultsAsync(results, destination, move ? "Move" : "Copy");
+            if (results.Count == 1 && results[0].UndoWarning is { } warning)
+                StatusText.Text += $"; undo unavailable: {warning}";
         }
         catch (Exception ex) { StatusText.Text = ex.Message; }
     }
 
-    private static bool PathExists(string path) => File.Exists(path) || Directory.Exists(path);
-
-    private static string GetAvailablePasteTarget(string desiredTarget)
-    {
-        if (!File.Exists(desiredTarget) && !Directory.Exists(desiredTarget)) return desiredTarget;
-        var directory = Path.GetDirectoryName(desiredTarget) ?? string.Empty;
-        var isDirectory = Directory.Exists(desiredTarget);
-        var fileName = Path.GetFileName(desiredTarget);
-        var extension = isDirectory ? string.Empty : Path.GetExtension(fileName);
-        var stem = isDirectory ? fileName : Path.GetFileNameWithoutExtension(fileName);
-        for (var number = 1; ; number++)
-        {
-            var candidate = Path.Combine(directory, $"{stem}-{number}{extension}");
-            if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
-        }
-    }
-
     private static bool ClipboardRequestsMove()
     {
-        try
+        var data = Clipboard.GetData("Preferred DropEffect");
+        if (data is null) return false;
+        var buffer = new byte[4];
+        if (data is MemoryStream stream)
         {
-            if (Clipboard.GetData("Preferred DropEffect") is MemoryStream stream)
-            {
-                stream.Position = 0;
-                var buffer = new byte[4];
-                if (stream.Read(buffer, 0, buffer.Length) == 4)
-                    return BitConverter.ToInt32(buffer, 0) == 2;
-            }
+            stream.Position = 0;
+            if (stream.Read(buffer, 0, buffer.Length) != buffer.Length)
+                throw new IOException("Clipboard drop effect is incomplete.");
         }
-        catch { }
-        return false;
+        else if (data is byte[] bytes && bytes.Length >= buffer.Length)
+            Array.Copy(bytes, buffer, buffer.Length);
+        else
+            throw new IOException("Clipboard drop effect is invalid.");
+
+        return (BitConverter.ToInt32(buffer, 0) & 2) != 0;
     }
 
-    private async Task RenameSelectionAsync()
+    private async Task RenameSelectionAsync(FileSystemEntry item)
     {
-        if (!CanOperateOnCurrentFolder) return;
-        var selected = GetSelectedFileItems();
-        if (selected.Count != 1) return;
-
-        var item = selected[0];
-        var newName = Interaction.InputBox("New name:", "Rename", item.Name).Trim();
+        var newName = Interaction.InputBox($"Rename 1 item:{Environment.NewLine}{item.FullPath}{Environment.NewLine}{Environment.NewLine}New name:", "Rename", item.Name).Trim();
         if (string.IsNullOrWhiteSpace(newName) || string.Equals(newName, item.Name, StringComparison.Ordinal)) return;
         if (newName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
@@ -693,10 +1048,18 @@ FilterBox.TextChanged +=
 
         try
         {
-            EnsureTargetDoesNotExist(target);
-            await Task.Run(() => MovePath(item.FullPath, target));
-            StatusText.Text = $"Renamed to {newName}";
-            await RefreshAsync();
+            ClearUndoHistory();
+            var generation = ++_fileOperationGeneration;
+            var result = await Task.Run(() =>
+            {
+                EnsureTargetDoesNotExist(target);
+                return _fileOperations.MoveWithUndo(item.FullPath, target, item.IsDirectory);
+            });
+            if (generation == _fileOperationGeneration) _lastUndoMove = result.UndoToken;
+            if (_currentPath is not null && PathsEqual(parent, _currentPath)) await RefreshAsync();
+            StatusText.Text = result.UndoWarning is null
+                ? $"Renamed to {newName}"
+                : $"Renamed to {newName}; undo unavailable: {result.UndoWarning}";
         }
         catch (Exception ex)
         {
@@ -704,38 +1067,48 @@ FilterBox.TextChanged +=
         }
     }
 
-    private async Task DeleteSelectionAsync()
+    private async Task DeleteSelectionAsync(IReadOnlyList<FileSystemEntry> selected, string destination)
     {
-        if (!CanOperateOnCurrentFolder) return;
-        var selected = GetSelectedFileItems();
         if (selected.Count == 0) return;
-
-        var result = MessageBox.Show(
-            this,
-            selected.Count == 1
-                ? $"Move '{selected[0].Name}' to the Recycle Bin?"
-                : $"Move {selected.Count:N0} selected items to the Recycle Bin?",
-            "GoFile",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning);
-
-        if (result != MessageBoxResult.Yes) return;
+        if (!ConfirmPaths("Move to Recycle Bin", selected.Select(item => item.FullPath).ToList())) return;
 
         try
         {
-            await Task.Run(() =>
+            ClearUndoHistory();
+            _fileOperationGeneration++;
+            var results = await Task.Run(() =>
             {
+                var outcomes = new List<FileOperationResult>();
+                var cancelled = false;
                 foreach (var item in selected)
                 {
-                    if (item.IsDirectory)
-                        VBFileSystem.DeleteDirectory(item.FullPath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-                    else
-                        VBFileSystem.DeleteFile(item.FullPath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+                    if (cancelled)
+                    {
+                        outcomes.Add(new(item.FullPath, null, FileOperationStatus.Skipped, "Cancelled."));
+                        continue;
+                    }
+                    try
+                    {
+                        if (item.IsDirectory)
+                            VBFileSystem.DeleteDirectory(item.FullPath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+                        else
+                            VBFileSystem.DeleteFile(item.FullPath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+                        outcomes.Add(new(item.FullPath, null, FileOperationStatus.Succeeded, null));
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancelled = true;
+                        outcomes.Add(new(item.FullPath, null, FileOperationStatus.Skipped, "Cancelled."));
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException or NotSupportedException)
+                    {
+                        outcomes.Add(new(item.FullPath, null, FileOperationStatus.Failed, ex.Message));
+                    }
                 }
+                return outcomes;
             });
-
-            StatusText.Text = selected.Count == 1 ? "Moved 1 item to Recycle Bin" : $"Moved {selected.Count:N0} items to Recycle Bin";
-            await RefreshAsync();
+            await ShowTransferResultsAsync(results, destination, "Recycle Bin",
+                "Some items may already have been moved to the Recycle Bin.");
         }
         catch (Exception ex)
         {
@@ -748,23 +1121,15 @@ FilterBox.TextChanged +=
         if (!CanOperateOnCurrentFolder || _stack.Count == 0) return;
         var entries = _stack.Items.ToList();
         var destination = _currentPath!;
+        ClearUndoHistory();
+        _fileOperationGeneration++;
         StatusText.Text = $"Copying Stack · {entries.Count:N0} item(s)…";
 
         try
         {
-            await Task.Run(() =>
-            {
-                foreach (var entry in entries)
-                {
-                    var target = Path.Combine(destination, GetLeafName(entry.FullPath));
-                    if (PathsEqual(entry.FullPath, target)) continue;
-                    EnsureTargetDoesNotExist(target);
-                    CopyPath(entry.FullPath, target);
-                }
-            });
-
-            StatusText.Text = $"Copied Stack · {entries.Count:N0} item(s)";
-            await RefreshAsync();
+            var results = await Task.Run(() => _fileOperations.Transfer(
+                entries.Select(entry => entry.FullPath), destination, move: false, renameCollisions: false));
+            await ShowTransferResultsAsync(results, destination, "Copy Stack");
         }
         catch (Exception ex)
         {
@@ -778,91 +1143,223 @@ FilterBox.TextChanged +=
             throw new IOException($"Destination already contains '{GetLeafName(target)}'.");
     }
 
-    private static void CopyPath(string source, string target)
+    private void ClearUndoHistory()
     {
-        if (Directory.Exists(source))
-        {
-            CopyDirectory(source, target);
-            return;
-        }
-        File.Copy(source, target, overwrite: false);
+        _lastUndoMove = null;
+        _lastBatchUndo = null;
     }
 
-    private static void MovePath(string source, string target)
+    private IReadOnlyList<FileSystemEntry> StackRenameTargets()
     {
-        if (Directory.Exists(source))
-        {
-            try { Directory.Move(source, target); }
-            catch (IOException)
-            {
-                CopyDirectory(source, target);
-                Directory.Delete(source, recursive: true);
-            }
-            return;
-        }
+        var selected = StackList.SelectedItems.OfType<StackViewEntry>().OrderBy(entry => entry.Sequence).ToList();
+        return (selected.Count > 0 ? selected : _stackViewItems.OrderBy(entry => entry.Sequence).ToList())
+            .Select(entry => entry.Item).ToList();
+    }
 
-        try { File.Move(source, target); }
-        catch (IOException)
+    private async void StackBatchRename_Click(object sender, RoutedEventArgs e)
+    {
+        var targets = StackRenameTargets();
+        if (targets.Count == 0) { StatusText.Text = "Stack is empty."; return; }
+        await ShowBatchRenameAsync(targets, StackList.SelectedItems.Count > 0 ? "Selected Stack entries" : "Entire Stack");
+    }
+
+    private async Task ShowBatchRenameAsync(IReadOnlyList<FileSystemEntry> targets, string scope)
+    {
+        if (!_stackReady || _undoInProgress || _batchRenameInProgress || targets.Count == 0) return;
+        _batchRenameInProgress = true;
+        var generation = _fileOperationGeneration;
+        var dialog = new BatchRenameWindow(targets, _stack.Items.Select(item => item.FullPath).ToArray(), _batchRenames, scope)
         {
-            File.Copy(source, target, overwrite: false);
-            File.Delete(source);
+            Owner = this
+        };
+        dialog.OperationStarting += (_, _) =>
+        {
+            ClearUndoHistory();
+            generation = ++_fileOperationGeneration;
+        };
+        bool? result;
+        try { result = dialog.ShowDialog(); }
+        finally { _batchRenameInProgress = false; }
+        if (result != true) return;
+        var successes = dialog.Results.Where(item => item.Succeeded).ToList();
+        var failures = dialog.Results.Where(item => !item.Succeeded).ToList();
+        var stackChanged = false;
+        foreach (var item in successes)
+            stackChanged |= ReplaceStackPath(item.Preview.Item.FullPath, item.Preview.Destination!);
+        if (stackChanged) { UpdateStackStatus(); QueueStackSave(); }
+        if (generation == _fileOperationGeneration)
+            _lastBatchUndo = successes.Where(item => item.UndoToken is not null).Select(item => item.UndoToken!).ToList();
+        if (_currentPath is not null && successes.Any(item =>
+                string.Equals(Path.GetDirectoryName(item.Preview.Item.FullPath), _currentPath, StringComparison.OrdinalIgnoreCase)))
+            await RefreshAsync();
+        var warnings = successes.Where(item => item.UndoWarning is not null).ToList();
+        var summary = $"Batch rename: {successes.Count:N0} succeeded, {failures.Count:N0} failed, {warnings.Count:N0} undo warning(s)";
+        StatusText.Text = summary;
+        if (failures.Count > 0 || warnings.Count > 0)
+        {
+            var details = failures.Select(item => $"{item.Preview.Item.FullPath}: {item.Error}")
+                .Concat(warnings.Select(item => $"{item.Preview.Destination}: {item.UndoWarning}"));
+            MessageBox.Show(this, $"{summary}{Environment.NewLine}{Environment.NewLine}{string.Join(Environment.NewLine, details)}",
+                "Batch rename", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
-    private static void CopyDirectory(string source, string target)
+    private bool ReplaceStackPath(string oldPath, string newPath)
     {
-        Directory.CreateDirectory(target);
-        foreach (var file in Directory.EnumerateFiles(source))
-            File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: false);
-        foreach (var directory in Directory.EnumerateDirectories(source))
-            CopyDirectory(directory, Path.Combine(target, Path.GetFileName(directory)));
+        if (!_stackViewByPath.TryGetValue(oldPath, out var previous)) return false;
+        var item = previous.Item;
+        var replacement = new FileSystemEntry(Path.GetFileName(newPath), newPath, item.IsDirectory,
+            item.SizeBytes, item.Modified, item.Created);
+        if (!_stack.Replace(oldPath, replacement)) return false;
+        var selected = StackList.SelectedItems.Contains(previous);
+        var index = _stackViewItems.IndexOf(previous);
+        var updated = new StackViewEntry(previous.Sequence, replacement);
+        _stackViewByPath.Remove(oldPath);
+        _stackViewByPath.Add(newPath, updated);
+        _stackViewItems[index] = updated;
+        if (selected) StackList.SelectedItems.Add(updated);
+        SetVisibleStackMarker(oldPath, false);
+        SetVisibleStackMarker(newPath, true);
+        return true;
+    }
+
+    private async Task UndoMoveAsync()
+    {
+        if (_lastBatchUndo is { Count: > 0 } batch)
+        {
+            await UndoBatchAsync(batch);
+            return;
+        }
+        var token = _lastUndoMove;
+        if (token is null || _undoInProgress) return;
+        if (!ConfirmPaths("Undo move", [token.Destination], token.Original)) return;
+        _undoInProgress = true;
+        try
+        {
+            await Task.Run(() => _fileOperations.UndoMove(token));
+            _lastUndoMove = null;
+            var parent = Path.GetDirectoryName(token.Original);
+            if (parent is not null && _currentPath is not null && PathsEqual(parent, _currentPath))
+                await RefreshAsync();
+            StatusText.Text = $"Restored {GetLeafName(token.Original)}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or Win32Exception)
+        {
+            StatusText.Text = $"Could not undo: {ex.Message}";
+        }
+        finally
+        {
+            _undoInProgress = false;
+        }
+    }
+
+    private async Task UndoBatchAsync(IReadOnlyList<MoveUndoToken> tokens)
+    {
+        if (_undoInProgress || !ConfirmPaths("Undo batch rename",
+                tokens.Select(token => $"{token.Destination}{Environment.NewLine}  -> {token.Original}").ToList())) return;
+        _undoInProgress = true;
+        var wasStackEnabled = StackButton.IsEnabled;
+        var wasPanelEnabled = StackPanelBorder.IsEnabled;
+        StackButton.IsEnabled = false;
+        StackPanelBorder.IsEnabled = false;
+        var stackChanged = false;
+        try
+        {
+            var stackPaths = _stack.Items.Select(item => item.FullPath).ToArray();
+            var results = await Task.Run(() => _batchRenames.Undo(tokens, stackPaths));
+            var failures = results.Where(item => !item.Succeeded).ToList();
+            var successes = results.Where(item => item.Succeeded).ToList();
+            foreach (var item in successes)
+                stackChanged |= ReplaceStackPath(item.Token.Destination, item.Token.Original);
+            _lastBatchUndo = failures.AsEnumerable().Reverse().Select(item => item.Token).ToList();
+            if (stackChanged) { UpdateStackStatus(); QueueStackSave(); }
+            if (_currentPath is not null && tokens.Any(token =>
+                    string.Equals(Path.GetDirectoryName(token.Original), _currentPath, StringComparison.OrdinalIgnoreCase)))
+                await RefreshAsync();
+            StatusText.Text = $"Undo batch: {successes.Count:N0} restored, {failures.Count:N0} failed";
+            if (failures.Count > 0)
+                MessageBox.Show(this, $"{StatusText.Text}{Environment.NewLine}{Environment.NewLine}{string.Join(Environment.NewLine, failures.Select(item => $"{item.Token.Destination}: {item.Error}"))}",
+                    "Undo batch rename", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            StackButton.IsEnabled = wasStackEnabled;
+            StackPanelBorder.IsEnabled = wasPanelEnabled;
+            _undoInProgress = false;
+        }
+    }
+
+    private async Task ShowTransferResultsAsync(IReadOnlyList<FileOperationResult> results, string destination, string action,
+        string failureNote = "Failed operations may leave partial destination files or folders.")
+    {
+        var succeeded = results.Count(result => result.Status == FileOperationStatus.Succeeded);
+        var skipped = results.Count(result => result.Status == FileOperationStatus.Skipped);
+        var failures = results.Where(result => result.Status == FileOperationStatus.Failed).ToList();
+        if (!string.IsNullOrEmpty(_currentPath) && PathsEqual(_currentPath, destination))
+            await RefreshAsync();
+        var summary = $"{action}: {succeeded:N0} succeeded, {skipped:N0} skipped, {failures.Count:N0} failed";
+        StatusText.Text = summary;
+        if (failures.Count > 0)
+        {
+            var details = string.Join(Environment.NewLine, failures.Take(10).Select(result =>
+                $"{result.Source}: {result.Error}"));
+            if (failures.Count > 10) details += $"{Environment.NewLine}... and {failures.Count - 10:N0} more.";
+            MessageBox.Show(this, $"{summary}{Environment.NewLine}{Environment.NewLine}{details}{Environment.NewLine}{Environment.NewLine}{failureNote}",
+                "GoFile", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private IReadOnlyList<FileSystemEntry> GetSelectedFileItems() => FileList.SelectedItems.OfType<FileSystemEntry>().ToList();
 
-    private void AddSelectedItemsToStack()
+    private void AddItemsToStack(IReadOnlyList<FileSystemEntry> selected)
     {
-        var selected = GetSelectedFileItems();
+        if (!_stackReady)
+        {
+            StatusText.Text = "Stack is still loading.";
+            return;
+        }
         if (selected.Count == 0) return;
-        var added = selected.Count(item => _stack.Add(item));
-        FileList.Items.Refresh();
+        var added = selected.Count(AddToStack);
         UpdateStackStatus();
-        FileList.UnselectAll();
-        UpdateSelectionStatus();
-        FileList.Focus();
+        if (added > 0) QueueStackSave();
         StatusText.Text = added switch { 0 => "Selected items are already in Stack", 1 => "Added 1 item to Stack", _ => $"Added {added:N0} items to Stack" };
     }
 
-    private void RemoveSelectedItemsFromStack()
+    private void RemoveItemsFromStack(IReadOnlyList<FileSystemEntry> selected)
     {
-        var selected = GetSelectedFileItems();
+        if (!_stackReady)
+        {
+            StatusText.Text = "Stack is still loading.";
+            return;
+        }
         if (selected.Count == 0) return;
-        var removed = selected.Count(item => _stack.Remove(item.FullPath));
-        FileList.Items.Refresh();
+        var removed = selected.Count(item => RemoveFromStack(item.FullPath));
         UpdateStackStatus();
-        FileList.UnselectAll();
-        UpdateSelectionStatus();
-        FileList.Focus();
+        if (removed > 0) QueueStackSave();
         StatusText.Text = removed switch { 0 => "Selected items are not in Stack", 1 => "Removed 1 item from Stack", _ => $"Removed {removed:N0} items from Stack" };
     }
 
-    private void SyncStackView()
+    private bool AddToStack(FileSystemEntry item)
     {
-        var livePaths = new HashSet<string>(_stack.Items.Select(item => item.FullPath), StringComparer.OrdinalIgnoreCase);
-        foreach (var stalePath in _stackSequenceByPath.Keys.Where(path => !livePaths.Contains(path)).ToList())
-            _stackSequenceByPath.Remove(stalePath);
+        if (!_stack.Add(item)) return false;
+        var entry = new StackViewEntry(_nextStackSequence++, item);
+        _stackViewByPath.Add(item.FullPath, entry);
+        _stackViewItems.Add(entry);
+        SetVisibleStackMarker(item.FullPath, true);
+        return true;
+    }
 
-        _stackViewItems.Clear();
-        foreach (var item in _stack.Items)
-        {
-            if (!_stackSequenceByPath.TryGetValue(item.FullPath, out var sequence))
-            {
-                sequence = _nextStackSequence++;
-                _stackSequenceByPath[item.FullPath] = sequence;
-            }
-            _stackViewItems.Add(new StackViewEntry(sequence, item));
-        }
-        ApplyStackSort();
+    private bool RemoveFromStack(string path)
+    {
+        if (!_stack.Remove(path)) return false;
+        if (_stackViewByPath.Remove(path, out var entry)) _stackViewItems.Remove(entry);
+        SetVisibleStackMarker(path, false);
+        return true;
+    }
+
+    private void SetVisibleStackMarker(string path, bool isInStack)
+    {
+        if (_visibleItemsByPath.TryGetValue(path, out var item)) item.IsInStack = isInStack;
     }
 
     private void StackHeader_Click(object sender, RoutedEventArgs e)
@@ -908,7 +1405,6 @@ FilterBox.TextChanged +=
 
     private void UpdateStackStatus()
     {
-        SyncStackView();
         var size = FileSystemEntry.FormatBytes(_stack.TotalKnownBytes);
         StackButton.Content = _stack.Count == 0 ? "Stack: 0" : $"Stack: {_stack.Count:N0} · {size}";
         StackHeadingText.Text = _stack.Count == 0 ? "Stack" : $"Stack · {_stack.Count:N0} items · {size}";
@@ -920,41 +1416,6 @@ FilterBox.TextChanged +=
         SelectionStatusText.Text = count == 1 ? "1 selected" : $"{count:N0} selected";
     }
 
-    private void AddSelectionToStack_Click(object sender, RoutedEventArgs e)
-    {
-        if (_contextTargetItem is not null)
-        {
-            var added = _stack.Add(_contextTargetItem);
-            FileList.Items.Refresh();
-            UpdateStackStatus();
-            StatusText.Text = added ? "Added 1 item to Stack" : "Selected item is already in Stack";
-            _contextTargetItem = null;
-            FileList.UnselectAll();
-            UpdateSelectionStatus();
-            FileList.Focus();
-            return;
-        }
-
-        AddSelectedItemsToStack();
-    }
-
-    private void RemoveSelectionFromStack_Click(object sender, RoutedEventArgs e)
-    {
-        if (_contextTargetItem is not null)
-        {
-            var removed = _stack.Remove(_contextTargetItem.FullPath);
-            FileList.Items.Refresh();
-            UpdateStackStatus();
-            StatusText.Text = removed ? "Removed 1 item from Stack" : "Selected item is not in Stack";
-            _contextTargetItem = null;
-            FileList.UnselectAll();
-            UpdateSelectionStatus();
-            FileList.Focus();
-            return;
-        }
-
-        RemoveSelectedItemsFromStack();
-    }
     private void StackButton_Click(object sender, RoutedEventArgs e) => StackPanelBorder.Visibility = StackPanelBorder.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
 
     private void CloseStack_Click(object sender, RoutedEventArgs e)
@@ -963,27 +1424,161 @@ FilterBox.TextChanged +=
         FileList.Focus();
     }
 
-    private void RemoveSelectedStackItems_Click(object sender, RoutedEventArgs e)
+    private async void StackList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        var selected = StackList.SelectedItems.OfType<StackViewEntry>().ToList();
-        if (selected.Count == 0) return;
-        foreach (var item in selected) _stack.Remove(item.FullPath);
-        FileList.Items.Refresh();
-        UpdateStackStatus();
-        StatusText.Text = selected.Count == 1 ? "Removed 1 item from Stack" : $"Removed {selected.Count:N0} items from Stack";
+        if (e.OriginalSource is not DependencyObject source ||
+            FindVisualParent<ListViewItem>(source)?.DataContext is not StackViewEntry entry) return;
+        e.Handled = true;
+        await NavigateToStackEntryAsync(entry);
     }
+
+    private Task NavigateToStackEntryAsync(StackViewEntry entry) => NavigateToStackPathAsync(entry.FullPath);
+
+    private async Task NavigateToStackPathAsync(string path)
+    {
+        var parent = GetParentPath(path);
+        if (string.IsNullOrWhiteSpace(parent))
+        {
+            StatusText.Text = $"Cannot locate the parent of {path}";
+            return;
+        }
+        if (!string.IsNullOrEmpty(FilterBox.Text)) FilterBox.Clear();
+        var navigation = NavigateAsync(parent);
+        var generation = _navigationGeneration;
+        await navigation;
+        if (!IsCurrentGeneration(generation)) return;
+        if (_visibleItemsByPath.TryGetValue(path, out var item))
+        {
+            FileList.SelectedItem = item;
+            FileList.ScrollIntoView(item);
+            FileList.Focus();
+        }
+        else
+            StatusText.Text = $"Stack item not found or inaccessible: {path}";
+    }
+
+    private void OpenTerminal(string directory)
+    {
+        try
+        {
+            var start = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System),
+                UseShellExecute = true
+            };
+            start.ArgumentList.Add("-NoExit");
+            start.ArgumentList.Add("-Command");
+            start.ArgumentList.Add($"Set-Location -LiteralPath '{directory.Replace("'", "''")}'");
+            Process.Start(start);
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            StatusText.Text = $"Could not open PowerShell: {ex.Message}";
+        }
+    }
+
+    private void FileList_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _dragStart = e.GetPosition(FileList);
+        _dragStartedOnFile = e.OriginalSource is DependencyObject source &&
+            FindVisualParent<ListViewItem>(source)?.DataContext is FileSystemEntry;
+    }
+
+    private void FileList_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_dragStartedOnFile || e.LeftButton != MouseButtonState.Pressed) return;
+        var position = e.GetPosition(FileList);
+        if (Math.Abs(position.X - _dragStart.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(position.Y - _dragStart.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+        _dragStartedOnFile = false;
+        var selected = GetSelectedFileItems();
+        if (selected.Count == 0) return;
+        var files = new StringCollection();
+        files.AddRange(selected.Select(item => item.FullPath).ToArray());
+        var data = new DataObject();
+        data.SetFileDropList(files);
+        DragDrop.DoDragDrop(FileList, data, DragDropEffects.Copy);
+    }
+
+    private static void Stack_DragOver(object sender, DragEventArgs e)
+    {
+        try { e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; }
+        catch (ExternalException) { e.Effects = DragDropEffects.None; }
+        e.Handled = true;
+    }
+
+    private async void Stack_Drop(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        string[] paths;
+        try
+        {
+            if (e.Data.GetData(DataFormats.FileDrop) is not string[] dropped || dropped.Length == 0) return;
+            paths = dropped;
+        }
+        catch (ExternalException ex)
+        {
+            StatusText.Text = $"Could not read dropped items: {ex.Message}";
+            return;
+        }
+        StatusText.Text = $"Reading {paths.Length:N0} dropped item(s)…";
+        var results = await Task.Run(() => paths.Select(ReadDroppedStackItem).ToList());
+        if (_batchRenameInProgress || _undoInProgress)
+        {
+            StatusText.Text = "Drop was not added because a rename or undo is in progress.";
+            return;
+        }
+        var added = 0;
+        foreach (var result in results)
+            if (result.Item is not null && AddToStack(result.Item)) added++;
+        if (added > 0) QueueStackSave();
+        UpdateStackStatus();
+        var failures = results.Where(result => result.Error is not null).ToList();
+        StatusText.Text = $"Stack: {added:N0} added, {results.Count - added - failures.Count:N0} already present, {failures.Count:N0} failed";
+        if (failures.Count > 0)
+        {
+            var details = string.Join(Environment.NewLine, failures.Take(10).Select(result => result.Error));
+            if (failures.Count > 10) details += $"{Environment.NewLine}... and {failures.Count - 10:N0} more.";
+            MessageBox.Show(this, details, "Could not add all items", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private static (FileSystemEntry? Item, string? Error) ReadDroppedStackItem(string path)
+    {
+        try
+        {
+            var fullPath = Path.GetFullPath(path);
+            var attributes = File.GetAttributes(fullPath);
+            var isDirectory = (attributes & FileAttributes.Directory) != 0;
+            FileSystemInfo info = isDirectory ? new DirectoryInfo(fullPath) : new FileInfo(fullPath);
+            var size = isDirectory ? (long?)null : ((FileInfo)info).Length;
+            return (new FileSystemEntry(info.Name, fullPath, isDirectory, size, info.LastWriteTime, info.CreationTime), null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException or NotSupportedException)
+        {
+            return (null, $"{path}: {ex.Message}");
+        }
+    }
+
+    private async void RemoveSelectedStackItems_Click(object sender, RoutedEventArgs e) =>
+        await ExecuteSelectionActionAsync("stack-remove", StackList);
 
     private void ClearStack_Click(object sender, RoutedEventArgs e)
     {
         if (_stack.Count == 0) return;
+        if (!ConfirmPaths("Clear Stack", _stack.Items.Select(item => item.FullPath).ToList())) return;
         var count = _stack.Count;
+        foreach (var item in _stack.Items) SetVisibleStackMarker(item.FullPath, false);
         _stack.Clear();
-        _stackSequenceByPath.Clear();
+        _stackViewByPath.Clear();
+        _stackViewItems.Clear();
         _nextStackSequence = 1;
         _stackSortProperty = nameof(StackViewEntry.Sequence);
         _stackSortDirection = ListSortDirection.Ascending;
-        FileList.Items.Refresh();
+        ApplyStackSort();
         UpdateStackStatus();
+        QueueStackSave();
         StatusText.Text = count == 1 ? "Cleared 1 item from Stack" : $"Cleared {count:N0} items from Stack";
     }
 
@@ -994,70 +1589,53 @@ FilterBox.TextChanged +=
         StatusText.Text = _stack.Count == 1 ? "Copied 1 Stack path" : $"Copied {_stack.Count:N0} Stack paths";
     }
 
-    private void CopySelectedPaths_Click(object sender, RoutedEventArgs e) => CopySelectedPaths();
-
-    private void CopySelectedPaths()
+    private void CopySelectedPaths(IReadOnlyList<FileSystemEntry> selected)
     {
-        var selected = GetSelectedFileItems();
         if (selected.Count == 0) return;
-        Clipboard.SetText(string.Join(Environment.NewLine, selected.Select(item => item.FullPath)));
-        StatusText.Text = selected.Count == 1 ? "Copied 1 path" : $"Copied {selected.Count:N0} paths";
+        try
+        {
+            Clipboard.SetText(string.Join(Environment.NewLine, selected.Select(item => item.FullPath)));
+            StatusText.Text = selected.Count == 1 ? "Copied 1 path" : $"Copied {selected.Count:N0} paths";
+        }
+        catch (ExternalException ex) { StatusText.Text = $"Clipboard error: {ex.Message}"; }
     }
 
     private void FileList_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateSelectionStatus();
 
-    private void FileList_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        if (e.OriginalSource is not DependencyObject source) return;
-
-        var row = FindVisualParent<ListViewItem>(source);
-        if (row?.DataContext is not FileSystemEntry item) return;
-
-        // Store the exact row that opened the browser context menu. Context-menu
-        // Stack actions use this item directly instead of SelectedItems, so Stack
-        // membership can never accidentally widen the action scope.
-        _contextTargetItem = item;
-
-        FileList.UnselectAll();
-        row.IsSelected = true;
-    }
-
-
     private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         var textEntryActive = PathBox.Visibility == Visibility.Visible || FilterBox.IsKeyboardFocusWithin;
-
-        if (!textEntryActive && !IsStartPath(_currentPath))
+        var focusedList = StackList.IsKeyboardFocusWithin ? StackList : FileList;
+        if (!textEntryActive && (FileList.IsKeyboardFocusWithin || StackList.IsKeyboardFocusWithin) &&
+            (e.Key == Key.Apps || (e.Key == Key.F10 && Keyboard.Modifiers == ModifierKeys.Shift)))
         {
-            if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
-            {
-                e.Handled = true; CopyOrCutSelection(cut: false); return;
-            }
-            if (e.Key == Key.X && Keyboard.Modifiers == ModifierKeys.Control)
-            {
-                e.Handled = true; CopyOrCutSelection(cut: true); return;
-            }
-            if (e.Key == Key.V && Keyboard.Modifiers == ModifierKeys.Control)
-            {
-                e.Handled = true; await PasteHereAsync(); return;
-            }
-            if (e.Key == Key.F2)
-            {
-                e.Handled = true; await RenameSelectionAsync(); return;
-            }
-            if (e.Key == Key.Delete)
-            {
-                e.Handled = true; await DeleteSelectionAsync(); return;
-            }
+            e.Handled = true;
+            ShowActionMenu(focusedList, CreateActionContext(focusedList, null,
+                ReferenceEquals(focusedList, FileList) && FileList.SelectedItems.Count == 0), true);
+            return;
         }
-
-        if (e.Key == Key.Space && PathBox.Visibility != Visibility.Visible && FileList.IsKeyboardFocusWithin)
+        if (!textEntryActive)
         {
-            e.Handled = true; AddSelectedItemsToStack(); return;
-        }
-        if (e.Key == Key.C && Keyboard.Modifiers.HasFlag(ModifierKeys.Control) && Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && PathBox.Visibility != Visibility.Visible)
-        {
-            e.Handled = true; CopySelectedPaths(); return;
+            string? action = (e.Key, Keyboard.Modifiers) switch
+            {
+                (Key.C, ModifierKeys.Control | ModifierKeys.Shift) => "paths",
+                (Key.C, ModifierKeys.Control) => "copy",
+                (Key.X, ModifierKeys.Control) => "cut",
+                (Key.V, ModifierKeys.Control) => "paste",
+                (Key.Z, ModifierKeys.Control) => "undo",
+                (Key.F2, ModifierKeys.None) => "rename",
+                (Key.Delete, ModifierKeys.None) => ReferenceEquals(focusedList, StackList) ? "stack-remove" : "delete",
+                (Key.Space, ModifierKeys.None) when FileList.IsKeyboardFocusWithin => "stack-add",
+                (Key.Enter, ModifierKeys.None) when FileList.IsKeyboardFocusWithin || StackList.IsKeyboardFocusWithin =>
+                    ReferenceEquals(focusedList, StackList) ? "go-to" : "open",
+                _ => null
+            };
+            if (action is not null)
+            {
+                e.Handled = true;
+                await ExecuteSelectionActionAsync(action, focusedList);
+                return;
+            }
         }
         if (e.Key == Key.L && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
         {

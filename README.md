@@ -8,9 +8,9 @@ The goal is not to recreate every feature of Windows Explorer. GoFile is intenti
 
 ## Current prototype
 
-PROTOTYPE 0005 // rev.30
+PROTOTYPE 0005 // rev.35
 
-rev.30 represents the current working prototype and includes the core navigation, file-operation, filtering, sorting, and Stack workflows.
+rev.35 represents the current working prototype and includes the core navigation, file-operation, filtering, sorting, and Stack workflows.
 
 ## Architecture
 
@@ -102,6 +102,7 @@ GoFile supports the normal day-to-day filesystem operations:
 - Copy
 - Cut
 - Paste
+- New folder
 - Rename
 - Delete to Recycle Bin
 - Copy full path
@@ -114,12 +115,94 @@ Keyboard shortcuts include:
 - `F2` — Rename
 - `Delete` — Move to Recycle Bin
 - `Ctrl+Shift+C` — Copy full path
+- `Ctrl+Z` — Undo the most recent supported rename, batch rename, or single-item move
 - `F5` — Refresh
 - `Alt+Left` — Back
 - `Alt+Right` — Forward
 - `Alt+Up` — Up
 - `Ctrl+L` — Edit path
 - `Space` — Add selection to Stack
+
+The file-list context menu can open PowerShell in the current folder. Undo is
+limited to the latest rename, batch rename, or single-item move in this session and is offered
+only when the filesystem can verify the item's identity before and after the
+operation. It will not overwrite an existing item. Cross-volume moves and batch
+moves cannot be undone.
+
+### Batch rename
+
+Choose **Batch rename...** in the Stack panel. It uses selected Stack entries,
+or the entire Stack when none are selected, in Stack sequence order. It is also
+available from the Browser and Stack item context menus. Batch rename currently
+supports regular files only; folders, linked/reparse-point files, missing files, inaccessible files, and files whose
+identity cannot be verified are reported in the preview and block applying.
+
+Add, reorder, and edit operations while the before-and-after preview updates.
+Options include find/replace, prefix/suffix, sequential numbers or letters,
+replacing or adjusting the last number, insertion/removal, case changes, spaces,
+trimming, regex with capture groups, creation dates, extension changes, wildcards,
+conditions, and templates. Each operation has a short description in the window.
+Templates support `{name}`, `{ext}` (including the dot), `{counter}`,
+`{created:yyyyMMdd}`, and `{parent}`. Numbers follow the original item order;
+skipped items can leave gaps. Extensions are preserved unless the extension
+operation explicitly changes them.
+
+The preview reports duplicate and existing destinations. Names that would
+collide with another item in the batch, including swaps, are blocked rather than
+overwritten. GoFile rechecks file identity and destinations before each rename;
+partial failures are reported. After confirmation, successful changes update
+Stack paths and retain their sequence numbers. Ctrl+Z can undo verified successful
+renames in the current session until a subsequent file operation; changed files
+or occupied original names are not overwritten and are reported.
+
+### Context-menu targeting
+
+Browser and Stack menus use the same registered-action targeting rules. Right-clicking
+an item in the selection targets the whole selection; right-clicking an unselected
+item targets only that item without changing the existing selection. Right-clicking
+blank space offers folder actions only. The context-menu key and Shift+F10 use the
+current selection. Stack actions use Stack selection, never browser selection.
+Single-item actions are disabled for multiple targets. Paste uses the folder captured
+when the menu opens, independently of the selected items. Moves and Recycle Bin
+operations show the affected paths and count before proceeding.
+
+Choose the **gear** in the status bar to show or hide actions and move them up or
+down. Adjacent actions with different group names have a separator between them.
+These settings affect menus, not keyboard shortcuts. Save applies the choices;
+Cancel leaves them unchanged. **Restore defaults** resets the registered menu
+actions when saved. Settings are stored in versioned JSON at
+`%LOCALAPPDATA%\GoFile\settings.json`. If loading fails, GoFile leaves the file
+untouched and disables settings changes for that session.
+
+**New folder...** creates a single folder in the current directory, even when an
+item is selected. It will not reuse or overwrite an existing name.
+
+### Custom tools and menu icons
+
+In Settings, turn **Show context-menu icons** on or off. Select **Manage custom
+tools...** to add, edit, remove, import, or export tools. Optional Notepad and
+Explorer examples can be added there. Choose **Done** and then **Save** in Settings
+to apply changes. Tools appear only for supported Browser or Stack targets and
+can be reordered or hidden with the other actions.
+
+Each tool uses a full path to an `.exe` and one argument per line. Put `{path}`
+on exactly one line for a single target, or `{paths}` for multiple targets; GoFile
+passes each path as a separate argument, so do not add quotes; blank lines are
+ignored. Select whether the
+tool supports files, folders, and multiple targets. Shells, script interpreters,
+and script files are not supported. GoFile displays the executable, argument
+template, target count, and paths before launching. This is not a sandbox: run
+only programs you trust. Imported tools never run automatically; review their
+executable paths and arguments first. Tool exports include those local paths and
+arguments. Other Settings sections are not yet included.
+
+Paste uses the current Windows clipboard. Folder copy and move operations reject
+destinations inside the source folder. To avoid following directory links during
+recursive copies, GoFile also rejects folder operations through linked folders
+and reports an error if a copied folder contains one.
+If Windows cannot move an item across volumes directly, GoFile reports the
+failure instead of copying and deleting the source automatically. Copy and
+verify it before deleting the original.
 
 ## Duplicate names
 
@@ -140,6 +223,10 @@ This intentionally avoids the longer Windows-style `(1)` naming convention.
 ## Stack
 
 Stack is GoFile's persistent working collection.
+It is saved under `%LOCALAPPDATA%\GoFile\stack.json` and restored at startup.
+Missing or offline entries remain in the Stack; GoFile does not contact their
+locations during restore. If the saved file cannot be read, it is left unchanged
+and saving is disabled for that session.
 
 It is separate from normal clipboard operations:
 
@@ -156,6 +243,8 @@ The Stack workspace supports:
 - Clear Stack
 - Copy Stack paths
 - Copy Stack here
+- Drag files from GoFile or Explorer onto the Stack button or Stack list
+- Double-click an entry, or select it and press Enter, to go to its location
 
 ### Stack sequence
 
@@ -228,3 +317,17 @@ If a future feature starts turning GoFile into a fundamentally different tool, i
 ```powershell
 dotnet restore GoFile.sln
 dotnet build GoFile.sln -c Debug
+
+
+
+cd P:\Main\mySoft\GoFile
+dotnet build GoFile.sln -c Debug
+
+.\src\GoFile.App\bin\Debug\net10.0-windows\win-x64\GoFile.App.exe
+```
+
+Run the automated regression tests with:
+
+```powershell
+dotnet test .\tests\GoFile.Windows.Tests\GoFile.Windows.Tests.csproj -c Debug
+```

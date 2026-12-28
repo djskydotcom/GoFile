@@ -1,0 +1,34 @@
+<Window x:Class="GoFile.App.CustomToolEditor"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Custom tool" Width="620" Height="570" MinWidth="520" MinHeight="500"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{StaticResource WindowBackground}" Foreground="{StaticResource TextPrimary}">
+    <DockPanel Margin="16">
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+            <Button Content="OK" Padding="16,5" Margin="0,0,8,0" IsDefault="True" Click="Ok_Click" />
+            <Button Content="Cancel" Padding="12,5" IsCancel="True" />
+        </StackPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <TextBlock Text="Name" Margin="0,0,0,4" />
+                <TextBox x:Name="NameBox" Margin="0,0,0,10" Padding="5" />
+                <TextBlock Text="Executable (.exe)" Margin="0,0,0,4" />
+                <DockPanel Margin="0,0,0,10">
+                    <Button DockPanel.Dock="Right" Content="Browse..." Padding="8,4" Margin="6,0,0,0" Click="Browse_Click" />
+                    <TextBox x:Name="ExecutableBox" Padding="5" />
+                </DockPanel>
+                <TextBlock Text="Arguments (one argument per line)" Margin="0,0,0,4" />
+                <TextBox x:Name="ArgumentsBox" Height="100" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Padding="5"
+                         FontFamily="Consolas" />
+                <TextBlock TextWrapping="Wrap" Margin="0,6,0,10" Foreground="{StaticResource TextSecondary}"
+                           Text="Put {path} on its own line for a single target, or {paths} for multiple targets. Do not add quotes: each line is passed as one argument. Shells and script interpreters are not supported." />
+                <CheckBox x:Name="FilesBox" Content="Files" Margin="0,0,0,6" Foreground="{StaticResource TextPrimary}" />
+                <CheckBox x:Name="FoldersBox" Content="Folders" Margin="0,0,0,6" Foreground="{StaticResource TextPrimary}" />
+                <CheckBox x:Name="MultipleBox" Content="Allow multiple targets" Margin="0,0,0,6" Foreground="{StaticResource TextPrimary}" />
+                <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}"
+                           Text="External programs can modify or delete files. Review the program and arguments before running." />
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</Window>

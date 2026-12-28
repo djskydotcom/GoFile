@@ -1,3 +1,5 @@
+using System.ComponentModel;
+
 namespace GoFile.Core.Models;
 
 public sealed record FileSystemEntry(
@@ -6,8 +8,12 @@ public sealed record FileSystemEntry(
     bool IsDirectory,
     long? SizeBytes,
     DateTime? Modified,
-    DateTime? Created)
+    DateTime? Created) : INotifyPropertyChanged
 {
+    private bool _isInStack;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public string Type =>
         IsDirectory
             ? "DIR"
@@ -30,10 +36,16 @@ public sealed record FileSystemEntry(
             : FormatBytes(SizeBytes.Value);
 
 
-    // This is a UI state flag, not filesystem metadata.
-    //
-    // The MainWindow refreshes affected rows after changing it.
-    public bool IsInStack { get; set; }
+    public bool IsInStack
+    {
+        get => _isInStack;
+        set
+        {
+            if (_isInStack == value) return;
+            _isInStack = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsInStack)));
+        }
+    }
 
 
     public static string FormatBytes(
