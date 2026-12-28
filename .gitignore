@@ -1,6 +1,7 @@
 # Build output
 [Bb]in/
 [Oo]bj/
+_project_backup/
 
 # Visual Studio
 .vs/
